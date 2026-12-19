@@ -15,6 +15,7 @@ Typical uses:
 - Live on `normal` for a few evenings before deciding.
 - Switch to `worst` during a storm-like or busy-cell window.
 - Try `mobile` if you are comparing a dish on a vehicle or a weak install.
+- Use `harsh` when you want streaming and video calls to stall on a severely congested path.
 - Keep fibre in place until the trial is over. `starlink-emu stop` or a reboot restores the previous WAN qdiscs.
 
 ## Requirements
@@ -121,8 +122,11 @@ Delay and jitter are applied **each way**. Approximate idle RTT is about twice t
 | `normal` | Typical evening | 120 / 15 Mbit/s | 18 ± 8 ms | normal | 0.2% (25% corr.) | 0.1% (50% corr.) | every 15 s: +50 ms and 5% loss for 300 ms | — | — |
 | `worst` | Partial obstruction, busy cell | 60 / 8 Mbit/s | 25 ± 12 ms | normal | 0.5% (30% corr.) | 0.5% (50% corr.) | every 15 s: +80 ms and 10% loss for 300 ms | every 45 s for 1.5 s | — |
 | `mobile` | Weak signal, congested cell | 25 / 5 Mbit/s | 30 ± 25 ms | pareto | 0.3% (40% corr.) | 0.3% (50% corr.) | every 25 s: +100 ms and 15% loss for 400 ms | every 90 s for 3 s | every 5 s rate wobbles to 30–100% of the preset rates |
+| `harsh` | Severe congestion, video stalls | 3 / 1 Mbit/s | 80 ± 40 ms | pareto | 5% (40% corr.) | 0.5% (50% corr.) | every 20 s: +120 ms and 25% loss for 500 ms | every 30 s for 2.5 s | — |
 
-The `mobile` preset specified a 25 s handover interval. The glitch size (+100 ms / 15% loss for 400 ms) is set slightly stronger than `worst` so the mobile path is clearly the harsher of the two.
+The `mobile` preset specified a 25 s handover interval. The glitch size (+100 ms / 15% loss for 400 ms) is set slightly stronger than `worst`.
+
+`harsh` is a stress preset below the other Starlink-like rates. About 3 Mbit/s down and 1 Mbit/s up, with high delay, jitter, and loss, is meant to make adaptive video and video calls stall.
 
 ## Quick start
 
@@ -137,6 +141,7 @@ starlink-emu start normal 3600
 starlink-emu start best
 starlink-emu start worst
 starlink-emu start mobile
+starlink-emu start harsh
 
 # Change profile without stopping the trial
 starlink-emu preset best
@@ -173,7 +178,7 @@ starlink-emu stop    # runs /etc/init.d/sqm restart
 
 OpenWrt 25.12 and later can expose the same controls under **Network → Starlink Emulator**. The page is a client-side LuCI view. It talks to `rpcd` over `ubus` and calls the installed `/usr/sbin/starlink-emu` binary.
 
-The tab shows whether the emulator is active or idle, the active preset, the remaining auto-off timer, and the current WAN `tc` / shaping status. Start accepts the same presets as the CLI (`best`, `normal`, `worst`, `mobile`) and an optional timeout in seconds. Leaving the timeout empty keeps the CLI default: the trial runs until **Stop** or reboot. A positive timeout uses the same auto-off path as `starlink-emu start <preset> <seconds>`.
+The tab shows whether the emulator is active or idle, the active preset, the remaining auto-off timer, and the current WAN `tc` / shaping status. Start accepts the same presets as the CLI (`best`, `normal`, `worst`, `mobile`, `harsh`) and an optional timeout in seconds. Leaving the timeout empty keeps the CLI default: the trial runs until **Stop** or reboot. A positive timeout uses the same auto-off path as `starlink-emu start <preset> <seconds>`.
 
 The LuCI backend uses the same `UP_DEV` / `DOWN_DEV` defaults as the CLI (`eth1` / `ifb4eth1`). Set those devices with the CLI when the WAN mapping is different.
 
@@ -204,7 +209,7 @@ Run these from a LAN client **and** from the router.
    ping -c 20 1.1.1.1
    ```
 
-   Expect roughly the preset RTT, visible jitter, and occasional handover spikes. `worst` and `mobile` should also show brief timeouts during dropouts.
+   Expect roughly the preset RTT, visible jitter, and occasional handover spikes. `worst`, `mobile`, and `harsh` should also show brief timeouts during dropouts.
 
 2. **LAN stays local**
 
@@ -259,7 +264,7 @@ Unloaded 51 ms, +79 ms download active, +302 ms upload active, 109.7 Mbps down /
 ## Commands and environment
 
 ```
-starlink-emu [options] start [best|normal|worst|mobile] [SECONDS]
+starlink-emu [options] start [best|normal|worst|mobile|harsh] [SECONDS]
 starlink-emu [options] preset <name>
 starlink-emu [options] status
 starlink-emu [options] stop

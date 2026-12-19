@@ -8,7 +8,8 @@ var PRESETS = [
 	[ 'best', _('best — clear sky, off-peak') ],
 	[ 'normal', _('normal — typical evening') ],
 	[ 'worst', _('worst — partial obstruction, busy cell') ],
-	[ 'mobile', _('mobile — weak signal, congested cell') ]
+	[ 'mobile', _('mobile — weak signal, congested cell') ],
+	[ 'harsh', _('harsh — severe congestion, video stalls') ]
 ];
 
 var callStatus = rpc.declare({
@@ -200,7 +201,7 @@ return view.extend({
 					E('div', { 'class': 'cbi-value-field' }, [
 						presetSelect,
 						E('div', { 'class': 'cbi-value-description' }, [
-							_('Same presets as starlink-emu start: best, normal, worst, mobile.')
+							_('Same presets as starlink-emu start: best, normal, worst, mobile, harsh.')
 						])
 					])
 				]),
@@ -240,8 +241,8 @@ return view.extend({
 		var preset = currentPreset();
 		var timeout = currentTimeout();
 
-		if ([ 'best', 'normal', 'worst', 'mobile' ].indexOf(preset) === -1) {
-			notifyError(_('Select a valid preset: best, normal, worst, or mobile.'));
+		if ([ 'best', 'normal', 'worst', 'mobile', 'harsh' ].indexOf(preset) === -1) {
+			notifyError(_('Select a valid preset: best, normal, worst, mobile, or harsh.'));
 			return;
 		}
 
