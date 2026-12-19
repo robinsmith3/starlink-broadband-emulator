@@ -28,7 +28,7 @@ is_uint() {
 
 valid_preset() {
 	case "$1" in
-		best|normal|worst|mobile) return 0 ;;
+		best|normal|worst|mobile|harsh) return 0 ;;
 		*) return 1 ;;
 	esac
 }
@@ -350,6 +350,13 @@ rpc_status() {
 				_delay=30
 				_jitter=25
 				;;
+			harsh)
+				_preset_desc="Starlink HARSH — severe congestion, video stalls"
+				_down_mbit=3
+				_up_mbit=1
+				_delay=80
+				_jitter=40
+				;;
 		esac
 
 		_duration=$(conf_get DURATION_S 2>/dev/null || echo 0)
@@ -446,7 +453,7 @@ rpc_start() {
 	fi
 
 	if ! valid_preset "$_preset"; then
-		emit_error "invalid preset (use best, normal, worst, or mobile)"
+		emit_error "invalid preset (use best, normal, worst, mobile, or harsh)"
 		return
 	fi
 

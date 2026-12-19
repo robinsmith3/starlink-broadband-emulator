@@ -59,8 +59,8 @@ START_MS=0
 usage() {
 	cat <<'EOF'
 Usage:
-  starlink-emu [options] start [best|normal|worst|mobile] [SECONDS]
-  starlink-emu [options] preset <best|normal|worst|mobile>
+  starlink-emu [options] start [best|normal|worst|mobile|harsh] [SECONDS]
+  starlink-emu [options] preset <best|normal|worst|mobile|harsh>
   starlink-emu [options] status
   starlink-emu [options] stop
   starlink-emu help
@@ -83,6 +83,7 @@ Presets:
   normal   Typical evening Starlink
   worst    Partial obstruction, busy cell
   mobile   Weak signal, congested mobile cell
+  harsh    Severe congestion; streaming and calls stall
 
 Examples:
   starlink-emu start normal
@@ -278,7 +279,7 @@ iface_exists() {
 
 valid_preset() {
 	case "$1" in
-		best|normal|worst|mobile) return 0 ;;
+		best|normal|worst|mobile|harsh) return 0 ;;
 		*) return 1 ;;
 	esac
 }
@@ -363,8 +364,26 @@ load_preset() {
 			WOBBLE_MIN_PCT=30
 			WOBBLE_MAX_PCT=100
 			;;
+		harsh)
+			PRESET_DESC="Starlink HARSH — severe congestion, video stalls"
+			DOWN_MBIT=3
+			UP_MBIT=1
+			DELAY_MS=80
+			JITTER_MS=40
+			DIST_NAME=pareto
+			LOSS_PCT="5%"
+			LOSS_CORR="40%"
+			REORDER_PCT="0.5%"
+			REORDER_CORR="50%"
+			HANDOVER_EVERY_S=20
+			HANDOVER_EXTRA_MS=120
+			HANDOVER_LOSS="25%"
+			HANDOVER_DUR_MS=500
+			DROPOUT_EVERY_S=30
+			DROPOUT_DUR_MS=2500
+			;;
 		*)
-			die "unknown preset '$PRESET_NAME' (use best, normal, worst, or mobile)"
+			die "unknown preset '$PRESET_NAME' (use best, normal, worst, mobile, or harsh)"
 			;;
 	esac
 
@@ -917,7 +936,7 @@ cmd_start() {
 	_preset=${1:-normal}
 	_seconds=${2:-0}
 
-	valid_preset "$_preset" || die "unknown preset '$_preset' (use best, normal, worst, or mobile)"
+	valid_preset "$_preset" || die "unknown preset '$_preset' (use best, normal, worst, mobile, or harsh)"
 	if [ -n "${2:-}" ]; then
 		is_uint "$_seconds" || die "SECONDS must be a positive integer"
 		[ "$_seconds" -gt 0 ] || die "SECONDS must be a positive integer"
@@ -983,8 +1002,8 @@ cmd_start() {
 
 cmd_preset() {
 	_preset=${1:-}
-	[ -n "$_preset" ] || die "preset requires a name: best, normal, worst, or mobile"
-	valid_preset "$_preset" || die "unknown preset '$_preset' (use best, normal, worst, or mobile)"
+	[ -n "$_preset" ] || die "preset requires a name: best, normal, worst, mobile, or harsh"
+	valid_preset "$_preset" || die "unknown preset '$_preset' (use best, normal, worst, mobile, or harsh)"
 	require_root
 	ensure_state_dir
 	if ! is_running; then
