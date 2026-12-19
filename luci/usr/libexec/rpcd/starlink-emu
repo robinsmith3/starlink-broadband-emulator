@@ -283,7 +283,7 @@ rpc_status() {
 	_remain=""
 	_remain_fmt=""
 	_unlimited=1
-	_sqm="0"
+	_sqm="auto"
 	_status_text=""
 	_qdisc_up=""
 	_qdisc_down=""
@@ -361,7 +361,11 @@ rpc_status() {
 
 		_duration=$(conf_get DURATION_S 2>/dev/null || echo 0)
 		_start_ms=$(conf_get START_MS 2>/dev/null || echo 0)
-		_sqm=$(conf_get SQM_RESTART 2>/dev/null || echo 0)
+		_sqm=$(conf_get SQM_RESTART 2>/dev/null || echo auto)
+		case "$_sqm" in
+			auto|1|0) ;;
+			*) _sqm=auto ;;
+		esac
 		is_uint "$_duration" || _duration=0
 		is_uint "$_start_ms" || _start_ms=0
 
