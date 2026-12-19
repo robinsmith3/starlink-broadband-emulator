@@ -1,0 +1,16 @@
+{
+	"admin/network/starlink-emu": {
+		"title": "Starlink Emulator",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "starlink-emu"
+		},
+		"depends": {
+			"acl": [ "luci-app-starlink-emu" ],
+			"fs": {
+				"/usr/sbin/starlink-emu": "executable"
+			}
+		}
+	}
+}

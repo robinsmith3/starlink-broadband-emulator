@@ -46,6 +46,8 @@ opkg install kmod-netem tc-full coreutils-sleep kmod-ifb
 
 If `ip link add` cannot create an IFB, also install `ip-full`.
 
+The optional LuCI tab also needs a standard LuCI install plus `rpcd`, which are already present on typical OpenWrt web-interface images.
+
 ## Install
 
 Copy this repository to the router, then install the daemon and the distribution tables:
@@ -167,6 +169,31 @@ SQM_RESTART=1 starlink-emu start normal
 starlink-emu stop    # runs /etc/init.d/sqm restart
 ```
 
+## Optional LuCI web interface
+
+OpenWrt 25.12 and later can expose the same controls under **Network → Starlink Emulator**. The page is a client-side LuCI view. It talks to `rpcd` over `ubus` and calls the installed `/usr/sbin/starlink-emu` binary.
+
+The tab shows whether the emulator is active or idle, the active preset, the remaining auto-off timer, and the current WAN `tc` / shaping status. Start accepts the same presets as the CLI (`best`, `normal`, `worst`, `mobile`) and an optional timeout in seconds. Leaving the timeout empty keeps the CLI default: the trial runs until **Stop** or reboot. A positive timeout uses the same auto-off path as `starlink-emu start <preset> <seconds>`.
+
+The LuCI backend uses the same `UP_DEV` / `DOWN_DEV` defaults as the CLI (`eth1` / `ifb4eth1`). Set those devices with the CLI when the WAN mapping is different.
+
+Install `starlink-emu` first, then from this repository:
+
+```sh
+chmod +x install-luci.sh uninstall-luci.sh
+./install-luci.sh
+```
+
+`install-luci.sh` copies the menu, ACL, `rpcd` backend, and JS view, restarts `rpcd`, and clears `/tmp/luci-indexcache` plus `/tmp/luci-modulecache/*` so the tab appears immediately.
+
+Remove only the web interface with:
+
+```sh
+./uninstall-luci.sh
+```
+
+That leaves `/usr/sbin/starlink-emu` in place. Stop a running trial with the CLI or the LuCI **Stop** button.
+
 ## Testing and verification
 
 Run these from a LAN client **and** from the router.
@@ -251,6 +278,9 @@ starlink-emu [options] stop
 | --- | --- |
 | `starlink-emu` | POSIX `sh` / BusyBox `ash` daemon and CLI |
 | `scripts/install-dist-tables.sh` | Installs the iproute2 distribution tables into `/usr/lib/tc/` |
+| `luci/` | Optional OpenWrt 25.12 LuCI menu, ACL, `rpcd` backend, and JS view |
+| `install-luci.sh` | Installs the LuCI tab, restarts `rpcd`, and clears LuCI caches |
+| `uninstall-luci.sh` | Removes the LuCI tab and leaves `starlink-emu` installed |
 | `dist/normal.dist` | Standard netem normal delay table |
 | `dist/pareto.dist` | Standard netem pareto delay table |
 | `docs/images/waveform-baseline.png` | Example Waveform Bufferbloat result with the emulator stopped |

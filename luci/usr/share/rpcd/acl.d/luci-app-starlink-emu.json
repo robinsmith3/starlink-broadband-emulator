@@ -1,0 +1,15 @@
+{
+	"luci-app-starlink-emu": {
+		"description": "Grant access to the Starlink emulator LuCI controls",
+		"read": {
+			"ubus": {
+				"starlink-emu": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"starlink-emu": [ "start", "stop" ]
+			}
+		}
+	}
+}
