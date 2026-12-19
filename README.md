@@ -99,7 +99,7 @@ Examples of generic mappings:
 | `wan` | `wan` | `ifb4wan` |
 | `pppoe-wan` | `pppoe-wan` | `ifb4pppoe-wan` |
 
-If SQM is already enabled, use the same WAN and IFB names SQM uses. The emulator replaces those WAN qdiscs while it runs. Set `SQM_RESTART=1` so `stop` (or timer expiry) runs `/etc/init.d/sqm restart` and brings CAKE back.
+If SQM is already enabled, use the same WAN and IFB names SQM uses. The emulator replaces those WAN qdiscs while it runs. By default (`SQM_RESTART=auto`), `stop` and auto-off timeout run `/etc/init.d/sqm restart` when `/etc/init.d/sqm enabled` succeeds, which brings CAKE back. Use `SQM_RESTART=1` to always restart SQM when the init script exists, or `SQM_RESTART=0` to opt out.
 
 If SQM is not used, the emulator creates `DOWN_DEV` when it is missing, redirects WAN ingress onto that IFB, and removes what it created on `stop`.
 
@@ -107,7 +107,7 @@ Set the devices with flags or environment variables:
 
 ```sh
 UP_DEV=wan DOWN_DEV=ifb4wan starlink-emu start normal
-starlink-emu --up-dev wan --down-dev ifb4wan --sqm-restart start normal
+starlink-emu --up-dev wan --down-dev ifb4wan start normal
 ```
 
 LAN traffic never enters `UP_DEV` egress or the WAN IFB, so local copies, NAS access, and pinging the router itself stay fast.
@@ -166,13 +166,21 @@ starlink-emu stop
 
 If you cannot run the script, reboot the router. Qdiscs and `/tmp` state are not persistent across reboot. After reboot, restart SQM yourself if you normally use it.
 
-When SQM is part of your normal setup:
+When SQM is enabled, `stop` restores CAKE automatically:
 
 ```sh
-SQM_RESTART=1 starlink-emu start normal
+starlink-emu start normal
 # later
-starlink-emu stop    # runs /etc/init.d/sqm restart
+starlink-emu stop    # runs /etc/init.d/sqm restart if SQM is enabled
 ```
+
+`SQM_RESTART` controls that restore:
+
+- `auto` (default): restart SQM on stop or timer expiry when `/etc/init.d/sqm` is executable and `/etc/init.d/sqm enabled` succeeds
+- `1` or `--sqm-restart`: always run `/etc/init.d/sqm restart` if the init script is executable
+- `0`: never restart SQM
+
+The same restore runs after a LuCI **Stop** or auto-off timeout, because the web UI calls this CLI.
 
 ## Optional LuCI web interface
 
@@ -180,7 +188,7 @@ OpenWrt 25.12 and later can expose the same controls under **Network → Starlin
 
 The tab shows whether the emulator is active or idle, the active preset, the remaining auto-off timer, and the current WAN `tc` / shaping status. Start accepts the same presets as the CLI (`best`, `normal`, `worst`, `mobile`, `harsh`) and an optional timeout in seconds. Leaving the timeout empty keeps the CLI default: the trial runs until **Stop** or reboot. A positive timeout uses the same auto-off path as `starlink-emu start <preset> <seconds>`.
 
-The LuCI backend uses the same `UP_DEV` / `DOWN_DEV` defaults as the CLI (`eth1` / `ifb4eth1`). Set those devices with the CLI when the WAN mapping is different.
+The LuCI backend uses the same `UP_DEV` / `DOWN_DEV` defaults as the CLI (`eth1` / `ifb4eth1`). Set those devices with the CLI when the WAN mapping is different. Start and stop from the tab use the CLI default `SQM_RESTART=auto`, so enabled SQM / CAKE is restored when the trial ends.
 
 Install `starlink-emu` first, then from this repository:
 
@@ -274,7 +282,7 @@ starlink-emu [options] stop
 | --- | --- | --- |
 | `UP_DEV` / `--up-dev` | `eth1` | WAN device for upload shaping |
 | `DOWN_DEV` / `--down-dev` | `ifb4eth1` | IFB device for download shaping |
-| `SQM_RESTART` / `--sqm-restart` | off | On stop or timer expiry, run `/etc/init.d/sqm restart` |
+| `SQM_RESTART` / `--sqm-restart` | `auto` | On stop or timer expiry: `auto` restarts SQM if it is enabled, `1` always restarts SQM when the init script exists, `0` never restarts SQM |
 | `TC_LIB_DIR` | `/usr/lib/tc` | Location of `normal.dist` and `pareto.dist` |
 
 ## Files

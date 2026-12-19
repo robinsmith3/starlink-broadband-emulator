@@ -20,7 +20,7 @@ LOG_MAX_BYTES=262144
 
 UP_DEV="${UP_DEV:-eth1}"
 DOWN_DEV="${DOWN_DEV:-ifb4eth1}"
-SQM_RESTART="${SQM_RESTART:-0}"
+SQM_RESTART="${SQM_RESTART:-auto}"
 TC_LIB_DIR="${TC_LIB_DIR:-/usr/lib/tc}"
 TC_BIN="${TC_BIN:-}"
 
@@ -68,13 +68,16 @@ Usage:
 Options:
   --up-dev DEV         WAN egress device for upload shaping (default: eth1)
   --down-dev DEV       WAN ingress IFB for download shaping (default: ifb4eth1)
-  --sqm-restart        Restore CAKE SQM with /etc/init.d/sqm restart on stop
+  --sqm-restart        Always restore CAKE SQM on stop (same as SQM_RESTART=1)
   -h, --help           Show this help
 
 Environment:
   UP_DEV               Same as --up-dev
   DOWN_DEV             Same as --down-dev
-  SQM_RESTART=1        Same as --sqm-restart
+  SQM_RESTART          SQM restore on stop / auto-off (default: auto)
+                       auto  restart SQM if /etc/init.d/sqm is enabled
+                       1     always restart SQM if /etc/init.d/sqm exists
+                       0     never restart SQM
   TC_LIB_DIR           Directory with normal.dist and pareto.dist
                        (default: /usr/lib/tc)
 
@@ -91,7 +94,8 @@ Examples:
   starlink-emu preset best
   starlink-emu status
   starlink-emu stop
-  UP_DEV=wan DOWN_DEV=ifb4wan SQM_RESTART=1 starlink-emu start normal
+  UP_DEV=wan DOWN_DEV=ifb4wan starlink-emu start normal
+  SQM_RESTART=0 starlink-emu start normal
 
 Safe rollback: starlink-emu stop   or   reboot the router.
 EOF
@@ -418,6 +422,7 @@ load_config() {
 	# Config is written only by this script as KEY=VALUE lines.
 	# shellcheck disable=SC1090
 	. "$CONF_FILE"
+	normalize_sqm_restart
 	return 0
 }
 
@@ -585,8 +590,40 @@ apply_preset_now() {
 	return 0
 }
 
+normalize_sqm_restart() {
+	case "$SQM_RESTART" in
+		auto|1|0) ;;
+		'')
+			SQM_RESTART=auto
+			;;
+		*)
+			die "SQM_RESTART must be auto, 1, or 0"
+			;;
+	esac
+}
+
 sqm_available() {
 	[ -x /etc/init.d/sqm ]
+}
+
+sqm_enabled() {
+	sqm_available || return 1
+	/etc/init.d/sqm enabled >/dev/null 2>&1
+}
+
+should_restore_sqm() {
+	normalize_sqm_restart
+	case "$SQM_RESTART" in
+		0)
+			return 1
+			;;
+		1)
+			sqm_available
+			;;
+		*)
+			sqm_enabled
+			;;
+	esac
 }
 
 delete_root_qdisc() {
@@ -599,8 +636,8 @@ delete_root_qdisc() {
 cleanup_shaping() {
 	find_tc
 
-	if [ "$SQM_RESTART" = "1" ] && sqm_available; then
-		log_event "restoring SQM via /etc/init.d/sqm restart"
+	if should_restore_sqm; then
+		log_event "restoring SQM via /etc/init.d/sqm restart (SQM_RESTART=$SQM_RESTART)"
 		/etc/init.d/sqm restart >/dev/null 2>&1 || warn "SQM restart failed; check /etc/init.d/sqm"
 		return 0
 	fi
@@ -946,6 +983,7 @@ cmd_start() {
 
 	require_root
 	ensure_state_dir
+	normalize_sqm_restart
 	find_tc
 	check_fractional_sleep
 	check_dist_tables
@@ -1162,6 +1200,7 @@ parse_options() {
 
 main() {
 	parse_options "$@"
+	normalize_sqm_restart
 
 	case "$CMD" in
 		start)
