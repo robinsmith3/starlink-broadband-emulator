@@ -1,0 +1,1172 @@
+#!/bin/sh
+# starlink-emu — OpenWrt Starlink broadband emulator using Linux tc/netem
+#
+# Shapes WAN only: upload on WAN egress (UP_DEV) and download on the WAN
+# ingress IFB (DOWN_DEV). LAN-to-LAN and LAN-to-router traffic stay untouched.
+#
+# POSIX /bin/sh and BusyBox ash compatible. Run as root on the router.
+
+PATH="/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+export PATH
+
+STATE_DIR="${STARLINK_EMU_STATE_DIR:-/tmp/starlink-emu}"
+LOG_FILE="$STATE_DIR/events.log"
+LOG_BAK="$STATE_DIR/events.log.1"
+PID_FILE="$STATE_DIR/pid"
+PRESET_FILE="$STATE_DIR/preset"
+CONF_FILE="$STATE_DIR/config"
+STOP_FILE="$STATE_DIR/stop"
+LOG_MAX_BYTES=262144
+
+UP_DEV="${UP_DEV:-eth1}"
+DOWN_DEV="${DOWN_DEV:-ifb4eth1}"
+SQM_RESTART="${SQM_RESTART:-0}"
+TC_LIB_DIR="${TC_LIB_DIR:-/usr/lib/tc}"
+TC_BIN="${TC_BIN:-}"
+
+# Runtime impairment state (filled by load_preset / apply path)
+PRESET_NAME=""
+PRESET_DESC=""
+DOWN_MBIT=0
+UP_MBIT=0
+DELAY_MS=0
+JITTER_MS=0
+DIST_NAME="normal"
+LOSS_PCT=""
+LOSS_CORR=""
+REORDER_PCT=""
+REORDER_CORR=""
+HANDOVER_EVERY_S=0
+HANDOVER_EXTRA_MS=0
+HANDOVER_LOSS=""
+HANDOVER_DUR_MS=0
+DROPOUT_EVERY_S=0
+DROPOUT_DUR_MS=0
+WOBBLE_EVERY_S=0
+WOBBLE_MIN_PCT=30
+WOBBLE_MAX_PCT=100
+
+CUR_DOWN_MBIT=0
+CUR_UP_MBIT=0
+CUR_DELAY_MS=0
+CUR_LOSS=""
+CREATED_IFB=0
+CREATED_INGRESS=0
+CREATED_FILTER=0
+DURATION_S=0
+START_MS=0
+
+usage() {
+	cat <<'EOF'
+Usage:
+  starlink-emu [options] start [best|normal|worst|mobile] [SECONDS]
+  starlink-emu [options] preset <best|normal|worst|mobile>
+  starlink-emu [options] status
+  starlink-emu [options] stop
+  starlink-emu help
+
+Options:
+  --up-dev DEV         WAN egress device for upload shaping (default: eth1)
+  --down-dev DEV       WAN ingress IFB for download shaping (default: ifb4eth1)
+  --sqm-restart        Restore CAKE SQM with /etc/init.d/sqm restart on stop
+  -h, --help           Show this help
+
+Environment:
+  UP_DEV               Same as --up-dev
+  DOWN_DEV             Same as --down-dev
+  SQM_RESTART=1        Same as --sqm-restart
+  TC_LIB_DIR           Directory with normal.dist and pareto.dist
+                       (default: /usr/lib/tc)
+
+Presets:
+  best     Clear sky, off-peak Starlink
+  normal   Typical evening Starlink
+  worst    Partial obstruction, busy cell
+  mobile   Weak signal, congested mobile cell
+
+Examples:
+  starlink-emu start normal
+  starlink-emu start worst 3600
+  starlink-emu preset best
+  starlink-emu status
+  starlink-emu stop
+  UP_DEV=wan DOWN_DEV=ifb4wan SQM_RESTART=1 starlink-emu start normal
+
+Safe rollback: starlink-emu stop   or   reboot the router.
+EOF
+}
+
+die() {
+	printf 'starlink-emu: %s\n' "$*" >&2
+	exit 1
+}
+
+warn() {
+	printf 'starlink-emu: %s\n' "$*" >&2
+}
+
+have_cmd() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+require_root() {
+	if [ "$(id -u)" -ne 0 ]; then
+		die "must run as root on the router"
+	fi
+}
+
+find_tc() {
+	if [ -n "$TC_BIN" ] && [ -x "$TC_BIN" ]; then
+		return 0
+	fi
+	if have_cmd tc; then
+		TC_BIN=$(command -v tc)
+		return 0
+	fi
+	if [ -x /usr/libexec/tc-full ]; then
+		TC_BIN=/usr/libexec/tc-full
+		return 0
+	fi
+	die "tc not found; install tc-full"
+}
+
+tc_cmd() {
+	TC_LIB_DIR="$TC_LIB_DIR" "$TC_BIN" "$@"
+}
+
+now_ms() {
+	awk '{ printf "%d\n", $1 * 1000 }' /proc/uptime
+}
+
+utc_stamp() {
+	date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S'
+}
+
+ensure_state_dir() {
+	mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+}
+
+rotate_log() {
+	_sz=0
+	if [ -f "$LOG_FILE" ]; then
+		_sz=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
+		_sz=$(printf '%s' "$_sz" | tr -d ' ')
+	fi
+	if is_uint "$_sz" && [ "$_sz" -ge "$LOG_MAX_BYTES" ]; then
+		mv -f "$LOG_FILE" "$LOG_BAK" 2>/dev/null || true
+		: > "$LOG_FILE"
+	fi
+}
+
+log_event() {
+	ensure_state_dir
+	rotate_log
+	printf '%s %s\n' "$(utc_stamp)" "$*" >> "$LOG_FILE"
+}
+
+ms_sleep() {
+	_ms=$1
+	if ! is_uint "$_ms" || [ "$_ms" -le 0 ]; then
+		return 0
+	fi
+	_sec=$((_ms / 1000))
+	_rem=$((_ms % 1000))
+	if [ "$_rem" -eq 0 ]; then
+		sleep "$_sec"
+		return 0
+	fi
+	# Fractional sleep needs coreutils-sleep (or BusyBox with float duration).
+	_frac=$(printf '%03d' "$_rem")
+	if [ "$_sec" -gt 0 ]; then
+		sleep "${_sec}.${_frac}"
+	else
+		sleep "0.${_frac}"
+	fi
+}
+
+interruptible_sleep_ms() {
+	_left=$1
+	while [ "$_left" -gt 0 ]; do
+		if [ -f "$STOP_FILE" ]; then
+			return 1
+		fi
+		_step=100
+		if [ "$_left" -lt 100 ]; then
+			_step=$_left
+		fi
+		ms_sleep "$_step" || return 1
+		_left=$((_left - _step))
+	done
+	return 0
+}
+
+rand_pct() {
+	_min=$1
+	_max=$2
+	_span=$((_max - _min + 1))
+	_n=0
+	if [ -r /dev/urandom ]; then
+		_n=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' \n')
+	fi
+	if ! is_uint "$_n"; then
+		_n=$(awk 'BEGIN { srand(); printf "%d\n", int(rand() * 32768) }')
+	fi
+	echo $((_min + (_n % _span)))
+}
+
+check_fractional_sleep() {
+	if sleep 0.01 2>/dev/null; then
+		return 0
+	fi
+	die "fractional sleep is required for handover glitches; install coreutils-sleep"
+}
+
+find_dist_src() {
+	_self=$(self_path)
+	_dir=$(dirname "$_self")
+	for _cand in "$_dir/dist" "$_dir/../dist" "./dist"; do
+		if [ -f "$_cand/normal.dist" ] && [ -f "$_cand/pareto.dist" ]; then
+			printf '%s\n' "$_cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+install_dist_tables() {
+	_src=$1
+	mkdir -p "$TC_LIB_DIR" || return 1
+	cp "$_src/normal.dist" "$TC_LIB_DIR/normal.dist" || return 1
+	cp "$_src/pareto.dist" "$TC_LIB_DIR/pareto.dist" || return 1
+	chmod 644 "$TC_LIB_DIR/normal.dist" "$TC_LIB_DIR/pareto.dist" 2>/dev/null || true
+	return 0
+}
+
+check_dist_tables() {
+	if [ -f "$TC_LIB_DIR/normal.dist" ] && [ -f "$TC_LIB_DIR/pareto.dist" ]; then
+		return 0
+	fi
+	_src=$(find_dist_src 2>/dev/null || true)
+	if [ -n "$_src" ] && install_dist_tables "$_src"; then
+		log_event "installed netem distribution tables into $TC_LIB_DIR"
+		return 0
+	fi
+	die "missing $TC_LIB_DIR/normal.dist or pareto.dist; run scripts/install-dist-tables.sh"
+}
+
+check_netem_support() {
+	find_tc
+	_help=$(tc_cmd qdisc add 2>&1 || true)
+	case "$_help" in
+		*netem*) ;;
+		*)
+			die "this tc does not support netem; install tc-full (and ensure /sbin/tc points at it)"
+			;;
+	esac
+}
+
+iface_exists() {
+	ip link show dev "$1" >/dev/null 2>&1
+}
+
+valid_preset() {
+	case "$1" in
+		best|normal|worst|mobile) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+load_preset() {
+	PRESET_NAME=$1
+	WOBBLE_EVERY_S=0
+	DROPOUT_EVERY_S=0
+	DROPOUT_DUR_MS=0
+	LOSS_CORR=""
+	REORDER_PCT=""
+	REORDER_CORR=""
+
+	case "$PRESET_NAME" in
+		best)
+			PRESET_DESC="Starlink BEST — clear sky, off-peak"
+			DOWN_MBIT=200
+			UP_MBIT=30
+			DELAY_MS=12
+			JITTER_MS=3
+			DIST_NAME=normal
+			LOSS_PCT="0.05%"
+			HANDOVER_EVERY_S=15
+			HANDOVER_EXTRA_MS=10
+			HANDOVER_LOSS="1%"
+			HANDOVER_DUR_MS=150
+			;;
+		normal)
+			PRESET_DESC="Starlink NORMAL — typical evening"
+			DOWN_MBIT=120
+			UP_MBIT=15
+			DELAY_MS=18
+			JITTER_MS=8
+			DIST_NAME=normal
+			LOSS_PCT="0.2%"
+			LOSS_CORR="25%"
+			REORDER_PCT="0.1%"
+			REORDER_CORR="50%"
+			HANDOVER_EVERY_S=15
+			HANDOVER_EXTRA_MS=50
+			HANDOVER_LOSS="5%"
+			HANDOVER_DUR_MS=300
+			;;
+		worst)
+			PRESET_DESC="Starlink WORST — partial obstruction, busy cell"
+			DOWN_MBIT=60
+			UP_MBIT=8
+			DELAY_MS=25
+			JITTER_MS=12
+			DIST_NAME=normal
+			LOSS_PCT="0.5%"
+			LOSS_CORR="30%"
+			REORDER_PCT="0.5%"
+			REORDER_CORR="50%"
+			HANDOVER_EVERY_S=15
+			HANDOVER_EXTRA_MS=80
+			HANDOVER_LOSS="10%"
+			HANDOVER_DUR_MS=300
+			DROPOUT_EVERY_S=45
+			DROPOUT_DUR_MS=1500
+			;;
+		mobile)
+			PRESET_DESC="Poor MOBILE — weak signal, congested cell"
+			DOWN_MBIT=25
+			UP_MBIT=5
+			DELAY_MS=30
+			JITTER_MS=25
+			DIST_NAME=pareto
+			LOSS_PCT="0.3%"
+			LOSS_CORR="40%"
+			REORDER_PCT="0.3%"
+			REORDER_CORR="50%"
+			HANDOVER_EVERY_S=25
+			# Interval was specified; glitch magnitude is set here for a
+			# clearly worse mobile path than the WORST fixed preset.
+			HANDOVER_EXTRA_MS=100
+			HANDOVER_LOSS="15%"
+			HANDOVER_DUR_MS=400
+			DROPOUT_EVERY_S=90
+			DROPOUT_DUR_MS=3000
+			WOBBLE_EVERY_S=5
+			WOBBLE_MIN_PCT=30
+			WOBBLE_MAX_PCT=100
+			;;
+		*)
+			die "unknown preset '$PRESET_NAME' (use best, normal, worst, or mobile)"
+			;;
+	esac
+
+	CUR_DOWN_MBIT=$DOWN_MBIT
+	CUR_UP_MBIT=$UP_MBIT
+	CUR_DELAY_MS=$DELAY_MS
+	CUR_LOSS=$LOSS_PCT
+}
+
+save_config() {
+	ensure_state_dir
+	cat > "$CONF_FILE" <<EOF
+UP_DEV=$UP_DEV
+DOWN_DEV=$DOWN_DEV
+SQM_RESTART=$SQM_RESTART
+TC_LIB_DIR=$TC_LIB_DIR
+CREATED_IFB=$CREATED_IFB
+CREATED_INGRESS=$CREATED_INGRESS
+CREATED_FILTER=$CREATED_FILTER
+DURATION_S=$DURATION_S
+START_MS=$START_MS
+PRESET_NAME=$PRESET_NAME
+EOF
+}
+
+load_config() {
+	if [ ! -f "$CONF_FILE" ]; then
+		return 1
+	fi
+	# Config is written only by this script as KEY=VALUE lines.
+	# shellcheck disable=SC1090
+	. "$CONF_FILE"
+	return 0
+}
+
+daemon_pid() {
+	if [ ! -f "$PID_FILE" ]; then
+		return 1
+	fi
+	_pid=$(cat "$PID_FILE" 2>/dev/null || true)
+	if ! is_uint "$_pid"; then
+		return 1
+	fi
+	if ! kill -0 "$_pid" 2>/dev/null; then
+		return 1
+	fi
+	if [ ! -d "/proc/$_pid" ]; then
+		return 1
+	fi
+	echo "$_pid"
+	return 0
+}
+
+is_running() {
+	daemon_pid >/dev/null 2>&1
+}
+
+qdisc_is_ours() {
+	_dev=$1
+	_show=$(tc_cmd qdisc show dev "$_dev" 2>/dev/null || true)
+	case "$_show" in
+		*"qdisc netem"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+ingress_present() {
+	_show=$(tc_cmd qdisc show dev "$UP_DEV" 2>/dev/null || true)
+	case "$_show" in
+		*"qdisc ingress"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+redirect_present() {
+	_filt=$(tc_cmd filter show dev "$UP_DEV" parent ffff: 2>/dev/null || true)
+	case "$_filt" in
+		*"$DOWN_DEV"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+create_ifb() {
+	if ip link add "$DOWN_DEV" type ifb >/dev/null 2>&1; then
+		return 0
+	fi
+	if have_cmd modprobe; then
+		modprobe ifb >/dev/null 2>&1 || true
+	fi
+	if ip link add name "$DOWN_DEV" type ifb >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+add_redirect_filter() {
+	if tc_cmd filter add dev "$UP_DEV" parent ffff: protocol all prio 1 matchall \
+		action mirred egress redirect dev "$DOWN_DEV" >/dev/null 2>&1; then
+		return 0
+	fi
+	tc_cmd filter add dev "$UP_DEV" parent ffff: protocol ip prio 1 u32 \
+		match u32 0 0 action mirred egress redirect dev "$DOWN_DEV" >/dev/null 2>&1 || return 1
+	tc_cmd filter add dev "$UP_DEV" parent ffff: protocol ipv6 prio 2 u32 \
+		match u32 0 0 action mirred egress redirect dev "$DOWN_DEV" >/dev/null 2>&1 || true
+	return 0
+}
+
+ensure_wan_path() {
+	if ! iface_exists "$UP_DEV"; then
+		die "UP_DEV '$UP_DEV' does not exist; set it to the WAN kernel device"
+	fi
+
+	if ! iface_exists "$DOWN_DEV"; then
+		if create_ifb; then
+			CREATED_IFB=1
+			log_event "created IFB $DOWN_DEV"
+		else
+			die "DOWN_DEV '$DOWN_DEV' is missing and IFB create failed; install kmod-ifb and ip-full, or enable SQM so the IFB already exists"
+		fi
+	fi
+
+	ip link set dev "$DOWN_DEV" up >/dev/null 2>&1 || die "cannot bring up $DOWN_DEV"
+
+	if ! ingress_present; then
+		tc_cmd qdisc add dev "$UP_DEV" handle ffff: ingress || die "cannot add ingress qdisc on $UP_DEV"
+		CREATED_INGRESS=1
+		log_event "added ingress qdisc on $UP_DEV"
+	fi
+
+	if ! redirect_present; then
+		add_redirect_filter || die "cannot redirect $UP_DEV ingress to $DOWN_DEV (need act_mirred / tc-full)"
+		CREATED_FILTER=1
+		log_event "redirected $UP_DEV ingress to $DOWN_DEV"
+	fi
+}
+
+# Apply a full netem root qdisc. $1=dev $2=rate_mbit $3=delay_ms $4=loss
+apply_netem() {
+	_dev=$1
+	_rate=$2
+	_delay=$3
+	_loss=$4
+	_mode=$5
+
+	if [ "$_rate" -lt 1 ]; then
+		_rate=1
+	fi
+
+	# Build the argument list without relying on arrays.
+	set -- netem limit 10000 delay "${_delay}ms" "${JITTER_MS}ms" distribution "$DIST_NAME"
+
+	if [ -n "$_loss" ]; then
+		if [ -n "$LOSS_CORR" ] && [ "$_loss" != "100%" ]; then
+			set -- "$@" loss "$_loss" "$LOSS_CORR"
+		else
+			set -- "$@" loss "$_loss"
+		fi
+	fi
+
+	if [ -n "$REORDER_PCT" ] && [ "$_loss" != "100%" ]; then
+		if [ -n "$REORDER_CORR" ]; then
+			set -- "$@" reorder "$REORDER_PCT" "$REORDER_CORR"
+		else
+			set -- "$@" reorder "$REORDER_PCT"
+		fi
+	fi
+
+	set -- "$@" rate "${_rate}mbit"
+
+	if [ "$_mode" = "change" ] && qdisc_is_ours "$_dev"; then
+		if tc_cmd qdisc change dev "$_dev" root handle 1: "$@"; then
+			return 0
+		fi
+	fi
+
+	tc_cmd qdisc replace dev "$_dev" root handle 1: "$@"
+}
+
+apply_current() {
+	_mode=${1:-replace}
+	apply_netem "$UP_DEV" "$CUR_UP_MBIT" "$CUR_DELAY_MS" "$CUR_LOSS" "$_mode" || return 1
+	apply_netem "$DOWN_DEV" "$CUR_DOWN_MBIT" "$CUR_DELAY_MS" "$CUR_LOSS" "$_mode" || return 1
+	return 0
+}
+
+restore_baseline() {
+	CUR_DOWN_MBIT=$DOWN_MBIT
+	CUR_UP_MBIT=$UP_MBIT
+	CUR_DELAY_MS=$DELAY_MS
+	CUR_LOSS=$LOSS_PCT
+}
+
+apply_preset_now() {
+	restore_baseline
+	apply_current replace || return 1
+	log_event "applied preset=$PRESET_NAME down=${DOWN_MBIT}mbit up=${UP_MBIT}mbit delay=${DELAY_MS}ms jitter=${JITTER_MS}ms dist=$DIST_NAME loss=$LOSS_PCT"
+	return 0
+}
+
+sqm_available() {
+	[ -x /etc/init.d/sqm ]
+}
+
+delete_root_qdisc() {
+	_dev=$1
+	if iface_exists "$_dev"; then
+		tc_cmd qdisc del dev "$_dev" root >/dev/null 2>&1 || true
+	fi
+}
+
+cleanup_shaping() {
+	find_tc
+
+	if [ "$SQM_RESTART" = "1" ] && sqm_available; then
+		log_event "restoring SQM via /etc/init.d/sqm restart"
+		/etc/init.d/sqm restart >/dev/null 2>&1 || warn "SQM restart failed; check /etc/init.d/sqm"
+		return 0
+	fi
+
+	if [ "$SQM_RESTART" = "1" ] && ! sqm_available; then
+		warn "SQM_RESTART=1 but /etc/init.d/sqm is not present; removing netem qdiscs instead"
+	fi
+
+	delete_root_qdisc "$UP_DEV"
+	delete_root_qdisc "$DOWN_DEV"
+
+	if [ "$CREATED_FILTER" = "1" ] || [ "$CREATED_INGRESS" = "1" ]; then
+		tc_cmd qdisc del dev "$UP_DEV" ingress >/dev/null 2>&1 || true
+		log_event "removed emulator ingress redirect on $UP_DEV"
+	fi
+
+	if [ "$CREATED_IFB" = "1" ] && iface_exists "$DOWN_DEV"; then
+		ip link set dev "$DOWN_DEV" down >/dev/null 2>&1 || true
+		ip link delete "$DOWN_DEV" >/dev/null 2>&1 || true
+		log_event "removed emulator IFB $DOWN_DEV"
+	fi
+
+	log_event "removed netem qdiscs on $UP_DEV and $DOWN_DEV"
+}
+
+write_pid() {
+	echo $$ > "$PID_FILE"
+}
+
+clear_runtime_files() {
+	rm -f "$PID_FILE" "$STOP_FILE" "$PRESET_FILE"
+}
+
+request_stop() {
+	ensure_state_dir
+	: > "$STOP_FILE"
+	_pid=$(daemon_pid 2>/dev/null || true)
+	if [ -n "$_pid" ]; then
+		kill -TERM "$_pid" 2>/dev/null || true
+		_i=0
+		while [ "$_i" -lt 50 ]; do
+			if ! kill -0 "$_pid" 2>/dev/null; then
+				break
+			fi
+			ms_sleep 100
+			_i=$((_i + 1))
+		done
+		if kill -0 "$_pid" 2>/dev/null; then
+			kill -KILL "$_pid" 2>/dev/null || true
+		fi
+	fi
+}
+
+maybe_reload_preset() {
+	if [ ! -f "$PRESET_FILE" ]; then
+		return 0
+	fi
+	_want=$(cat "$PRESET_FILE" 2>/dev/null || true)
+	if valid_preset "$_want" && [ "$_want" != "$PRESET_NAME" ]; then
+		_prev=$PRESET_NAME
+		load_preset "$_want"
+		if apply_preset_now; then
+			PRESET_CHANGED=1
+			save_config
+			log_event "live preset switch to $_want"
+		else
+			load_preset "$_prev"
+			log_event "live preset switch to $_want failed; will retry"
+		fi
+	fi
+}
+
+watchdog_reapply() {
+	_need=0
+	if ! iface_exists "$DOWN_DEV"; then
+		_need=1
+	fi
+	if ! qdisc_is_ours "$UP_DEV"; then
+		_need=1
+	fi
+	if ! qdisc_is_ours "$DOWN_DEV"; then
+		_need=1
+	fi
+	if ! ingress_present || ! redirect_present; then
+		_need=1
+	fi
+	if [ "$_need" -eq 1 ]; then
+		log_event "WAN qdisc changed underneath emulator; reapplying preset=$PRESET_NAME"
+		_had_ifb=0
+		if iface_exists "$DOWN_DEV"; then
+			_had_ifb=1
+		fi
+		if iface_exists "$UP_DEV" && { [ "$_had_ifb" -eq 1 ] || create_ifb; }; then
+			if [ "$_had_ifb" -eq 0 ]; then
+				CREATED_IFB=1
+			fi
+			ip link set dev "$DOWN_DEV" up >/dev/null 2>&1 || true
+			if ! ingress_present; then
+				tc_cmd qdisc add dev "$UP_DEV" handle ffff: ingress >/dev/null 2>&1 || true
+			fi
+			if ! redirect_present; then
+				add_redirect_filter >/dev/null 2>&1 || true
+			fi
+			if apply_current replace; then
+				save_config
+			else
+				log_event "reapply failed; will retry"
+			fi
+		else
+			log_event "reapply skipped; WAN or IFB device missing"
+		fi
+	fi
+}
+
+timer_expired() {
+	if ! is_uint "$DURATION_S" || [ "$DURATION_S" -le 0 ]; then
+		return 1
+	fi
+	_now=$(now_ms)
+	_elapsed_ms=$((_now - START_MS))
+	_limit_ms=$((DURATION_S * 1000))
+	if [ "$_elapsed_ms" -ge "$_limit_ms" ]; then
+		return 0
+	fi
+	return 1
+}
+
+daemon_cleanup() {
+	if [ "$DAEMON_CLEANED" = "1" ]; then
+		return 0
+	fi
+	DAEMON_CLEANED=1
+	log_event "daemon stopping"
+	cleanup_shaping
+	: > "$STATE_DIR/restored"
+	clear_runtime_files
+}
+
+daemon_loop() {
+	DAEMON_CLEANED=0
+	PRESET_CHANGED=0
+	write_pid
+	trap ' : > "$STOP_FILE" ' TERM INT HUP
+	trap ' daemon_cleanup ' EXIT
+
+	load_config || true
+	if [ -f "$PRESET_FILE" ]; then
+		_p=$(cat "$PRESET_FILE" 2>/dev/null || true)
+		if valid_preset "$_p"; then
+			PRESET_NAME=$_p
+		fi
+	fi
+	valid_preset "$PRESET_NAME" || PRESET_NAME=normal
+	load_preset "$PRESET_NAME"
+	find_tc
+	check_dist_tables
+
+	_now=$(now_ms)
+	_next_handover=$((_now + HANDOVER_EVERY_S * 1000))
+	if [ "$DROPOUT_EVERY_S" -gt 0 ]; then
+		_next_dropout=$((_now + DROPOUT_EVERY_S * 1000))
+	else
+		_next_dropout=0
+	fi
+	if [ "$WOBBLE_EVERY_S" -gt 0 ]; then
+		_next_wobble=$((_now + WOBBLE_EVERY_S * 1000))
+	else
+		_next_wobble=0
+	fi
+	_next_watch=$((_now + 2000))
+
+	log_event "daemon started pid=$$ preset=$PRESET_NAME up=$UP_DEV down=$DOWN_DEV duration=${DURATION_S}s"
+
+	while [ ! -f "$STOP_FILE" ]; do
+		if timer_expired; then
+			log_event "timer expired after ${DURATION_S}s"
+			break
+		fi
+
+		maybe_reload_preset
+
+		# Reschedule periodic events after a live preset switch.
+		_now=$(now_ms)
+		if [ "$PRESET_CHANGED" = "1" ]; then
+			PRESET_CHANGED=0
+			_next_handover=0
+			_next_dropout=0
+			_next_wobble=0
+		fi
+		if [ "$HANDOVER_EVERY_S" -gt 0 ] && [ "$_next_handover" -eq 0 ]; then
+			_next_handover=$((_now + HANDOVER_EVERY_S * 1000))
+		fi
+
+		if [ "$DROPOUT_EVERY_S" -gt 0 ]; then
+			if [ "$_next_dropout" -eq 0 ]; then
+				_next_dropout=$((_now + DROPOUT_EVERY_S * 1000))
+			fi
+		else
+			_next_dropout=0
+		fi
+
+		if [ "$WOBBLE_EVERY_S" -gt 0 ]; then
+			if [ "$_next_wobble" -eq 0 ]; then
+				_next_wobble=$((_now + WOBBLE_EVERY_S * 1000))
+			fi
+		else
+			_next_wobble=0
+		fi
+
+		_now=$(now_ms)
+
+		if [ "$DROPOUT_EVERY_S" -gt 0 ] && [ "$_now" -ge "$_next_dropout" ]; then
+			CUR_LOSS="100%"
+			apply_current change || log_event "dropout apply failed"
+			log_event "dropout start duration=${DROPOUT_DUR_MS}ms"
+			interruptible_sleep_ms "$DROPOUT_DUR_MS" || break
+			restore_baseline
+			apply_current change || log_event "dropout restore failed"
+			log_event "dropout end"
+			_next_dropout=$(($(now_ms) + DROPOUT_EVERY_S * 1000))
+			# Push a colliding handover out so the two events do not stack.
+			if [ "$HANDOVER_EVERY_S" -gt 0 ]; then
+				_next_handover=$(($(now_ms) + HANDOVER_EVERY_S * 1000))
+			fi
+			continue
+		fi
+
+		if [ "$HANDOVER_EVERY_S" -gt 0 ] && [ "$_now" -ge "$_next_handover" ]; then
+			CUR_DELAY_MS=$((DELAY_MS + HANDOVER_EXTRA_MS))
+			CUR_LOSS=$HANDOVER_LOSS
+			apply_current change || log_event "handover apply failed"
+			log_event "handover glitch delay=${CUR_DELAY_MS}ms loss=$CUR_LOSS duration=${HANDOVER_DUR_MS}ms"
+			interruptible_sleep_ms "$HANDOVER_DUR_MS" || break
+			restore_baseline
+			apply_current change || log_event "handover restore failed"
+			log_event "handover glitch end"
+			_next_handover=$(($(now_ms) + HANDOVER_EVERY_S * 1000))
+			continue
+		fi
+
+		if [ "$WOBBLE_EVERY_S" -gt 0 ] && [ "$_now" -ge "$_next_wobble" ]; then
+			_pct=$(rand_pct "$WOBBLE_MIN_PCT" "$WOBBLE_MAX_PCT")
+			CUR_DOWN_MBIT=$((DOWN_MBIT * _pct / 100))
+			CUR_UP_MBIT=$((UP_MBIT * _pct / 100))
+			[ "$CUR_DOWN_MBIT" -lt 1 ] && CUR_DOWN_MBIT=1
+			[ "$CUR_UP_MBIT" -lt 1 ] && CUR_UP_MBIT=1
+			apply_current change || log_event "rate wobble apply failed"
+			log_event "rate wobble ${_pct}% down=${CUR_DOWN_MBIT}mbit up=${CUR_UP_MBIT}mbit"
+			_next_wobble=$(($(now_ms) + WOBBLE_EVERY_S * 1000))
+			continue
+		fi
+
+		if [ "$_now" -ge "$_next_watch" ]; then
+			watchdog_reapply
+			_next_watch=$(($(now_ms) + 2000))
+		fi
+
+		# Sleep until the next scheduled event, capped so stop/preset stay responsive.
+		_now=$(now_ms)
+		_sleep=500
+		if [ "$HANDOVER_EVERY_S" -gt 0 ]; then
+			_d=$((_next_handover - _now))
+			if [ "$_d" -lt "$_sleep" ]; then
+				_sleep=$_d
+			fi
+		fi
+		if [ "$_next_dropout" -gt 0 ]; then
+			_d=$((_next_dropout - _now))
+			if [ "$_d" -lt "$_sleep" ]; then
+				_sleep=$_d
+			fi
+		fi
+		if [ "$_next_wobble" -gt 0 ]; then
+			_d=$((_next_wobble - _now))
+			if [ "$_d" -lt "$_sleep" ]; then
+				_sleep=$_d
+			fi
+		fi
+		_d=$((_next_watch - _now))
+		if [ "$_d" -lt "$_sleep" ]; then
+			_sleep=$_d
+		fi
+		if is_uint "$DURATION_S" && [ "$DURATION_S" -gt 0 ]; then
+			_d=$((START_MS + DURATION_S * 1000 - _now))
+			if [ "$_d" -lt "$_sleep" ]; then
+				_sleep=$_d
+			fi
+		fi
+		if [ "$_sleep" -lt 50 ]; then
+			_sleep=50
+		fi
+		interruptible_sleep_ms "$_sleep" || break
+	done
+
+	daemon_cleanup
+	trap - TERM INT HUP EXIT
+	exit 0
+}
+
+self_path() {
+	_self=$0
+	case "$_self" in
+		/*) printf '%s\n' "$_self" ;;
+		*)
+			_dir=$(dirname "$_self")
+			_base=$(basename "$_self")
+			_abs=$(CDPATH='' cd "$_dir" 2>/dev/null && pwd)
+			printf '%s\n' "$_abs/$_base"
+			;;
+	esac
+}
+
+spawn_daemon() {
+	_self=$(self_path)
+	rm -f "$STOP_FILE"
+	if have_cmd setsid; then
+		setsid "$_self" daemon </dev/null >>"$STATE_DIR/daemon.out" 2>&1 &
+	else
+		# Last-resort detach if BusyBox was built without setsid.
+		( trap '' HUP; "$_self" daemon ) </dev/null >>"$STATE_DIR/daemon.out" 2>&1 &
+	fi
+
+	_i=0
+	while [ "$_i" -lt 50 ]; do
+		if is_running; then
+			return 0
+		fi
+		ms_sleep 100
+		_i=$((_i + 1))
+	done
+	return 1
+}
+
+cmd_start() {
+	_preset=${1:-normal}
+	_seconds=${2:-0}
+
+	valid_preset "$_preset" || die "unknown preset '$_preset' (use best, normal, worst, or mobile)"
+	if [ -n "${2:-}" ]; then
+		is_uint "$_seconds" || die "SECONDS must be a positive integer"
+		[ "$_seconds" -gt 0 ] || die "SECONDS must be a positive integer"
+	fi
+
+	require_root
+	ensure_state_dir
+	find_tc
+	check_fractional_sleep
+	check_dist_tables
+	check_netem_support
+
+	if is_running; then
+		die "already running (preset $(cat "$PRESET_FILE" 2>/dev/null || echo unknown)); use preset or stop"
+	fi
+
+	# Stale state from a crash: restore first so we do not leak qdiscs.
+	_cli_up=$UP_DEV
+	_cli_down=$DOWN_DEV
+	_cli_sqm=$SQM_RESTART
+	_cli_lib=$TC_LIB_DIR
+	if [ -f "$CONF_FILE" ]; then
+		load_config || true
+		cleanup_shaping
+		clear_runtime_files
+		rm -f "$CONF_FILE" "$STATE_DIR/restored"
+	fi
+	UP_DEV=$_cli_up
+	DOWN_DEV=$_cli_down
+	SQM_RESTART=$_cli_sqm
+	TC_LIB_DIR=$_cli_lib
+
+	CREATED_IFB=0
+	CREATED_INGRESS=0
+	CREATED_FILTER=0
+	DURATION_S=$_seconds
+	load_preset "$_preset"
+	ensure_wan_path
+	START_MS=$(now_ms)
+	printf '%s\n' "$PRESET_NAME" > "$PRESET_FILE"
+	rm -f "$STATE_DIR/restored"
+	save_config
+	if ! apply_preset_now; then
+		cleanup_shaping
+		clear_runtime_files
+		rm -f "$CONF_FILE"
+		die "failed to apply netem on $UP_DEV / $DOWN_DEV"
+	fi
+	if ! spawn_daemon; then
+		cleanup_shaping
+		clear_runtime_files
+		rm -f "$CONF_FILE"
+		die "daemon failed to start; see $STATE_DIR/daemon.out"
+	fi
+
+	printf 'Starlink emulator started: preset=%s up=%s down=%s' "$PRESET_NAME" "$UP_DEV" "$DOWN_DEV"
+	if [ "$DURATION_S" -gt 0 ]; then
+		printf ' duration=%ss' "$DURATION_S"
+	fi
+	printf '\n'
+	printf 'Stop with: starlink-emu stop\n'
+}
+
+cmd_preset() {
+	_preset=${1:-}
+	[ -n "$_preset" ] || die "preset requires a name: best, normal, worst, or mobile"
+	valid_preset "$_preset" || die "unknown preset '$_preset' (use best, normal, worst, or mobile)"
+	require_root
+	ensure_state_dir
+	if ! is_running; then
+		die "emulator is not running; use start first"
+	fi
+	printf '%s\n' "$_preset" > "$PRESET_FILE"
+	log_event "preset requested: $_preset"
+	printf 'Switching live preset to %s\n' "$_preset"
+}
+
+fmt_duration() {
+	_s=$1
+	if ! is_uint "$_s"; then
+		printf 'unknown'
+		return
+	fi
+	_h=$((_s / 3600))
+	_m=$(((_s % 3600) / 60))
+	_r=$((_s % 60))
+	if [ "$_h" -gt 0 ]; then
+		printf '%dh %dm %ds' "$_h" "$_m" "$_r"
+	elif [ "$_m" -gt 0 ]; then
+		printf '%dm %ds' "$_m" "$_r"
+	else
+		printf '%ds' "$_r"
+	fi
+}
+
+cmd_status() {
+	ensure_state_dir
+	find_tc 2>/dev/null || true
+
+	if is_running; then
+		load_config || true
+		_preset=$(cat "$PRESET_FILE" 2>/dev/null || echo "$PRESET_NAME")
+		if valid_preset "$_preset"; then
+			load_preset "$_preset"
+		fi
+		_now=$(now_ms)
+		_elapsed=0
+		if is_uint "$START_MS" && [ "$START_MS" -gt 0 ]; then
+			_elapsed=$(((_now - START_MS) / 1000))
+		fi
+		printf 'Starlink emulator: running\n'
+		printf 'Preset:            %s (%s)\n' "$_preset" "$PRESET_DESC"
+		printf 'WAN upload:        %s  %s Mbit/s\n' "$UP_DEV" "$UP_MBIT"
+		printf 'WAN download IFB:  %s  %s Mbit/s\n' "$DOWN_DEV" "$DOWN_MBIT"
+		printf 'One-way delay:     %s ± %s ms (%s)\n' "$DELAY_MS" "$JITTER_MS" "$DIST_NAME"
+		printf 'Elapsed:           %s\n' "$(fmt_duration "$_elapsed")"
+		if is_uint "$DURATION_S" && [ "$DURATION_S" -gt 0 ]; then
+			_remain=$((DURATION_S - _elapsed))
+			if [ "$_remain" -lt 0 ]; then
+				_remain=0
+			fi
+			printf 'Remaining:         %s\n' "$(fmt_duration "$_remain")"
+		else
+			printf 'Remaining:         unlimited (until stop or reboot)\n'
+		fi
+		printf 'SQM restore:       %s\n' "$SQM_RESTART"
+		printf 'PID:               %s\n' "$(daemon_pid)"
+	else
+		printf 'Starlink emulator: stopped\n'
+		if [ -f "$CONF_FILE" ]; then
+			load_config || true
+			printf 'Last UP_DEV:       %s\n' "$UP_DEV"
+			printf 'Last DOWN_DEV:     %s\n' "$DOWN_DEV"
+		fi
+	fi
+
+	if [ -n "$TC_BIN" ]; then
+		printf '\nWAN qdiscs:\n'
+		if iface_exists "$UP_DEV"; then
+			tc_cmd qdisc show dev "$UP_DEV" 2>/dev/null || true
+		else
+			printf '  %s: not present\n' "$UP_DEV"
+		fi
+		if iface_exists "$DOWN_DEV"; then
+			tc_cmd qdisc show dev "$DOWN_DEV" 2>/dev/null || true
+		else
+			printf '  %s: not present\n' "$DOWN_DEV"
+		fi
+	fi
+
+	if [ -f "$LOG_FILE" ]; then
+		printf '\nRecent events:\n'
+		tail -n 12 "$LOG_FILE" 2>/dev/null || true
+	fi
+}
+
+cmd_stop() {
+	require_root
+	ensure_state_dir
+	find_tc
+
+	if [ -f "$CONF_FILE" ]; then
+		load_config || true
+	fi
+
+	if is_running; then
+		request_stop
+	fi
+
+	# If the daemon crashed before restoring, finish the rollback here.
+	if [ ! -f "$STATE_DIR/restored" ]; then
+		if [ -f "$CONF_FILE" ] || qdisc_is_ours "$UP_DEV" || qdisc_is_ours "$DOWN_DEV"; then
+			cleanup_shaping
+		fi
+	fi
+
+	clear_runtime_files
+	rm -f "$CONF_FILE" "$STATE_DIR/restored"
+	log_event "stop complete"
+	printf 'Starlink emulator stopped; WAN shaping restored.\n'
+}
+
+parse_options() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--up-dev)
+				[ $# -ge 2 ] || die "--up-dev requires a device name"
+				UP_DEV=$2
+				shift 2
+				;;
+			--down-dev)
+				[ $# -ge 2 ] || die "--down-dev requires a device name"
+				DOWN_DEV=$2
+				shift 2
+				;;
+			--sqm-restart)
+				SQM_RESTART=1
+				shift
+				;;
+			-h|--help|help)
+				usage
+				exit 0
+				;;
+			--)
+				shift
+				break
+				;;
+			-*)
+				die "unknown option '$1' (try --help)"
+				;;
+			*)
+				break
+				;;
+		esac
+	done
+
+	CMD=${1:-}
+	ARG1=${2:-}
+	ARG2=${3:-}
+}
+
+main() {
+	parse_options "$@"
+
+	case "$CMD" in
+		start)
+			cmd_start "$ARG1" "$ARG2"
+			;;
+		preset)
+			cmd_preset "$ARG1"
+			;;
+		status)
+			cmd_status
+			;;
+		stop)
+			cmd_stop
+			;;
+		daemon)
+			require_root
+			ensure_state_dir
+			daemon_loop
+			;;
+		help|'')
+			usage
+			;;
+		*)
+			die "unknown command '$CMD' (try --help)"
+			;;
+	esac
+}
+
+main "$@"
