@@ -209,7 +209,13 @@ Run these from a LAN client **and** from the router.
 
 ## Example test results
 
-Waveform Bufferbloat Test results from a LAN client while the emulator was running. Throughput sits near the preset caps, and latency under load reflects the added Starlink delay.
+Waveform Bufferbloat Test results from a LAN client. The first result is the non-emulated baseline with the emulator stopped. The later results were captured while the emulator was running: throughput sits near the preset caps, and latency under load reflects the added Starlink delay.
+
+### Baseline, emulator stopped (Grade A+)
+
+Non-emulated / stopped baseline. Unloaded 7 ms, +0 ms download active, +0 ms upload active, 801.3 Mbps down / 89.8 Mbps up.
+
+![Waveform Bufferbloat result with the emulator stopped: Grade A+](docs/images/waveform-baseline.png)
 
 ### `best` (Grade C)
 
@@ -247,6 +253,7 @@ starlink-emu [options] stop
 | `scripts/install-dist-tables.sh` | Installs the iproute2 distribution tables into `/usr/lib/tc/` |
 | `dist/normal.dist` | Standard netem normal delay table |
 | `dist/pareto.dist` | Standard netem pareto delay table |
+| `docs/images/waveform-baseline.png` | Example Waveform Bufferbloat result with the emulator stopped |
 | `docs/images/waveform-best.png` | Example Waveform Bufferbloat result on the `best` preset |
 | `docs/images/waveform-normal.png` | Example Waveform Bufferbloat result on the `normal` preset |
 
