@@ -69,7 +69,7 @@ Confirm the tables and fractional sleep:
 ```sh
 ls -l /usr/lib/tc/normal.dist /usr/lib/tc/pareto.dist
 sleep 0.15 && echo "fractional sleep works"
-tc qdisc add 2>&1 | grep netem
+tc qdisc add netem help 2>&1 | grep Usage
 ```
 
 ## Find `UP_DEV` and `DOWN_DEV`

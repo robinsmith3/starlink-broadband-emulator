@@ -264,9 +264,11 @@ check_dist_tables() {
 
 check_netem_support() {
 	find_tc
-	_help=$(tc_cmd qdisc add 2>&1 || true)
+	# `tc qdisc add` with no args can fail with "No such device" on OpenWrt
+	# 25.12 tc-full instead of listing qdisc kinds. Ask netem for its usage.
+	_help=$(tc_cmd qdisc add netem help 2>&1 || true)
 	case "$_help" in
-		*netem*) ;;
+		*Usage:*netem*) ;;
 		*)
 			die "this tc does not support netem; install tc-full (and ensure /sbin/tc points at it)"
 			;;
