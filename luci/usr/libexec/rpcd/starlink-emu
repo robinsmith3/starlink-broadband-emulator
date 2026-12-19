@@ -1,0 +1,533 @@
+#!/bin/sh
+# rpcd plugin: ubus object "starlink-emu"
+# Methods: status, start, stop
+# OpenWrt rpcd exec protocol: argv1=list|call, argv2=method, JSON args on stdin.
+
+PATH="/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+export PATH
+
+EMU_BIN="${STARLINK_EMU_BIN:-/usr/sbin/starlink-emu}"
+STATE_DIR="${STARLINK_EMU_STATE_DIR:-/tmp/starlink-emu}"
+PID_FILE="$STATE_DIR/pid"
+PRESET_FILE="$STATE_DIR/preset"
+CONF_FILE="$STATE_DIR/config"
+
+# 14 days. Keeps DURATION_S * 1000 inside signed 32-bit milliseconds.
+MAX_TIMEOUT_S=1209600
+
+have_cmd() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+valid_preset() {
+	case "$1" in
+		best|normal|worst|mobile) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+valid_iface() {
+	case "$1" in
+		''|*[!A-Za-z0-9_.:-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 15 ] || return 1
+	return 0
+}
+
+# Positive integer, no leading zeros, within the safe cap.
+valid_timeout() {
+	_t=$1
+	case "$_t" in
+		''|*[!0-9]*|0*) return 1 ;;
+	esac
+	[ "${#_t}" -le 7 ] || return 1
+	[ "$_t" -ge 1 ] || return 1
+	[ "$_t" -le "$MAX_TIMEOUT_S" ] || return 1
+	return 0
+}
+
+json_escape() {
+	# Escape a string for inclusion in a JSON double-quoted value.
+	printf '%s' "$1" | awk '
+		BEGIN { ORS = "" }
+		{
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\t/, "\\t")
+			gsub(/\r/, "\\r")
+			gsub(/\f/, "\\f")
+			gsub(/\010/, "\\b")
+			if (NR > 1)
+				printf "\\n"
+			printf "%s", $0
+		}
+	'
+}
+
+json_bool() {
+	if [ "$1" = "1" ] || [ "$1" = "true" ]; then
+		printf 'true'
+	else
+		printf 'false'
+	fi
+}
+
+json_str() {
+	printf '"%s"' "$(json_escape "$1")"
+}
+
+json_int_or_null() {
+	if is_uint "$1"; then
+		printf '%s' "$1"
+	else
+		printf 'null'
+	fi
+}
+
+emit_error() {
+	printf '{ "ok": false, "error": %s }\n' "$(json_str "$1")"
+}
+
+find_emu() {
+	if [ -n "$EMU_BIN" ] && [ -x "$EMU_BIN" ]; then
+		return 0
+	fi
+	if have_cmd starlink-emu; then
+		EMU_BIN=$(command -v starlink-emu)
+		return 0
+	fi
+	return 1
+}
+
+find_tc() {
+	if have_cmd tc; then
+		TC_BIN=$(command -v tc)
+		return 0
+	fi
+	if [ -x /usr/libexec/tc-full ]; then
+		TC_BIN=/usr/libexec/tc-full
+		return 0
+	fi
+	TC_BIN=""
+	return 1
+}
+
+conf_get() {
+	_key=$1
+	[ -f "$CONF_FILE" ] || return 1
+	case "$_key" in
+		UP_DEV|DOWN_DEV|SQM_RESTART|DURATION_S|START_MS|PRESET_NAME) ;;
+		*) return 1 ;;
+	esac
+	sed -n "s/^${_key}=\\(.*\\)\$/\\1/p" "$CONF_FILE" 2>/dev/null | head -n 1
+}
+
+now_ms() {
+	if [ -r /proc/uptime ]; then
+		awk '{ printf "%d\n", $1 * 1000 }' /proc/uptime
+	else
+		printf '0\n'
+	fi
+}
+
+fmt_duration() {
+	_s=$1
+	if ! is_uint "$_s"; then
+		printf 'unknown'
+		return
+	fi
+	_h=$((_s / 3600))
+	_m=$(((_s % 3600) / 60))
+	_r=$((_s % 60))
+	if [ "$_h" -gt 0 ]; then
+		printf '%dh %dm %ds' "$_h" "$_m" "$_r"
+	elif [ "$_m" -gt 0 ]; then
+		printf '%dm %ds' "$_m" "$_r"
+	else
+		printf '%ds' "$_r"
+	fi
+}
+
+daemon_pid() {
+	if [ ! -f "$PID_FILE" ]; then
+		return 1
+	fi
+	_pid=$(cat "$PID_FILE" 2>/dev/null || true)
+	if ! is_uint "$_pid"; then
+		return 1
+	fi
+	if ! kill -0 "$_pid" 2>/dev/null; then
+		return 1
+	fi
+	if [ ! -d "/proc/$_pid" ]; then
+		return 1
+	fi
+	printf '%s\n' "$_pid"
+	return 0
+}
+
+is_running() {
+	daemon_pid >/dev/null 2>&1
+}
+
+qdisc_show() {
+	_dev=$1
+	if [ -z "$TC_BIN" ]; then
+		printf 'tc not found'
+		return
+	fi
+	if ! valid_iface "$_dev"; then
+		printf 'invalid device name'
+		return
+	fi
+	if ! ip link show dev "$_dev" >/dev/null 2>&1; then
+		printf '%s: not present' "$_dev"
+		return
+	fi
+	TC_LIB_DIR="${TC_LIB_DIR:-/usr/lib/tc}" "$TC_BIN" qdisc show dev "$_dev" 2>/dev/null || true
+}
+
+# Extract a JSON object field as a string. Prefers OpenWrt jsonfilter / jshn.
+json_get_field() {
+	_json=$1
+	_key=$2
+
+	case "$_key" in
+		preset|timeout) ;;
+		*) return 1 ;;
+	esac
+
+	if have_cmd jsonfilter; then
+		printf '%s\n' "$_json" | jsonfilter -q -e "@.${_key}" 2>/dev/null || true
+		return 0
+	fi
+
+	if [ -r /usr/share/libubox/jshn.sh ]; then
+		# jshn communicates through shell variables; keep its stdout off the RPC reply.
+		_jshn_val=$(
+			# shellcheck disable=SC1091
+			. /usr/share/libubox/jshn.sh
+			_v=""
+			json_load "$_json" >/dev/null 2>&1 || exit 0
+			json_get_var _v "$_key" >/dev/null 2>&1 || true
+			printf '%s' "$_v"
+		)
+		printf '%s\n' "$_jshn_val"
+		return 0
+	fi
+
+	# Minimal fallback for compact JSON objects when OpenWrt helpers are absent.
+	printf '%s\n' "$_json" | awk -v key="$_key" '
+		{
+			json = json $0
+		}
+		END {
+			# "key" : "string"
+			pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+			if (match(json, pat)) {
+				val = substr(json, RSTART, RLENGTH)
+				sub("^.*:[[:space:]]*\"", "", val)
+				sub("\"$", "", val)
+				print val
+				exit
+			}
+			# "key" : number
+			pat = "\"" key "\"[[:space:]]*:[[:space:]]*-?[0-9][0-9]*"
+			if (match(json, pat)) {
+				val = substr(json, RSTART, RLENGTH)
+				sub("^.*:[[:space:]]*", "", val)
+				print val
+				exit
+			}
+		}
+	'
+}
+
+read_stdin() {
+	RPC_INPUT=$(cat)
+	# Trim surrounding whitespace without forking more than needed.
+	RPC_INPUT=$(printf '%s' "$RPC_INPUT" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+}
+
+require_json_object_or_empty() {
+	if [ -z "$RPC_INPUT" ]; then
+		return 0
+	fi
+	case "$RPC_INPUT" in
+		\{*\}) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+rpc_list() {
+	printf '%s\n' '{ "status": { }, "start": { "preset": "str", "timeout": "str" }, "stop": { } }'
+}
+
+rpc_status() {
+	_running=0
+	_pid=""
+	_preset=""
+	_preset_desc=""
+	_up_dev="eth1"
+	_down_dev="ifb4eth1"
+	_duration=0
+	_start_ms=0
+	_elapsed=0
+	_remain=""
+	_remain_fmt=""
+	_unlimited=1
+	_sqm="0"
+	_status_text=""
+	_qdisc_up=""
+	_qdisc_down=""
+	_shaping="idle"
+	_up_mbit=""
+	_down_mbit=""
+	_delay=""
+	_jitter=""
+
+	find_tc || true
+
+	if find_emu; then
+		_status_text=$("$EMU_BIN" status 2>/dev/null || true)
+	else
+		_status_text="starlink-emu is not installed at $EMU_BIN"
+	fi
+
+	_cfg_up=$(conf_get UP_DEV 2>/dev/null || true)
+	_cfg_down=$(conf_get DOWN_DEV 2>/dev/null || true)
+	if valid_iface "$_cfg_up"; then
+		_up_dev=$_cfg_up
+	fi
+	if valid_iface "$_cfg_down"; then
+		_down_dev=$_cfg_down
+	fi
+
+	if is_running; then
+		_running=1
+		_pid=$(daemon_pid)
+		_preset=$(cat "$PRESET_FILE" 2>/dev/null || true)
+		if ! valid_preset "$_preset"; then
+			_preset=$(conf_get PRESET_NAME 2>/dev/null || true)
+		fi
+		if ! valid_preset "$_preset"; then
+			_preset=""
+		fi
+
+		case "$_preset" in
+			best)
+				_preset_desc="Starlink BEST — clear sky, off-peak"
+				_down_mbit=200
+				_up_mbit=30
+				_delay=12
+				_jitter=3
+				;;
+			normal)
+				_preset_desc="Starlink NORMAL — typical evening"
+				_down_mbit=120
+				_up_mbit=15
+				_delay=18
+				_jitter=8
+				;;
+			worst)
+				_preset_desc="Starlink WORST — partial obstruction, busy cell"
+				_down_mbit=60
+				_up_mbit=8
+				_delay=25
+				_jitter=12
+				;;
+			mobile)
+				_preset_desc="Poor MOBILE — weak signal, congested cell"
+				_down_mbit=25
+				_up_mbit=5
+				_delay=30
+				_jitter=25
+				;;
+		esac
+
+		_duration=$(conf_get DURATION_S 2>/dev/null || echo 0)
+		_start_ms=$(conf_get START_MS 2>/dev/null || echo 0)
+		_sqm=$(conf_get SQM_RESTART 2>/dev/null || echo 0)
+		is_uint "$_duration" || _duration=0
+		is_uint "$_start_ms" || _start_ms=0
+
+		_now=$(now_ms)
+		if [ "$_start_ms" -gt 0 ] && [ "$_now" -ge "$_start_ms" ]; then
+			_elapsed=$(((_now - _start_ms) / 1000))
+		fi
+
+		if [ "$_duration" -gt 0 ]; then
+			_unlimited=0
+			_remain=$((_duration - _elapsed))
+			if [ "$_remain" -lt 0 ]; then
+				_remain=0
+			fi
+			_remain_fmt=$(fmt_duration "$_remain")
+		else
+			_remain=""
+			_remain_fmt="unlimited (until stop or reboot)"
+		fi
+	fi
+
+	_qdisc_up=$(qdisc_show "$_up_dev")
+	_qdisc_down=$(qdisc_show "$_down_dev")
+
+	_up_ours=0
+	_down_ours=0
+	case "$_qdisc_up" in
+		*"qdisc netem"*) _up_ours=1 ;;
+	esac
+	case "$_qdisc_down" in
+		*"qdisc netem"*) _down_ours=1 ;;
+	esac
+
+	if [ "$_running" -eq 1 ] && [ "$_up_ours" -eq 1 ] && [ "$_down_ours" -eq 1 ]; then
+		_shaping="netem active on ${_up_dev} and ${_down_dev}"
+	elif [ "$_running" -eq 1 ]; then
+		_shaping="emulator running; WAN netem qdiscs not fully present"
+	elif [ "$_up_ours" -eq 1 ] || [ "$_down_ours" -eq 1 ]; then
+		_shaping="emulator idle; leftover netem qdisc on WAN path"
+	else
+		_shaping="idle; WAN qdiscs are not shaped by the emulator"
+	fi
+
+	printf '{'
+	printf ' "ok": true,'
+	printf ' "running": %s,' "$(json_bool "$_running")"
+	printf ' "state": %s,' "$(json_str "$( [ "$_running" -eq 1 ] && echo active || echo idle )")"
+	printf ' "preset": %s,' "$(json_str "$_preset")"
+	printf ' "preset_desc": %s,' "$(json_str "$_preset_desc")"
+	printf ' "timeout_s": %s,' "$(json_int_or_null "$_duration")"
+	printf ' "unlimited": %s,' "$(json_bool "$_unlimited")"
+	printf ' "elapsed_s": %s,' "$(json_int_or_null "$_elapsed")"
+	printf ' "elapsed": %s,' "$(json_str "$( [ "$_running" -eq 1 ] && fmt_duration "$_elapsed" || echo "" )")"
+	if [ "$_unlimited" -eq 0 ] && [ "$_running" -eq 1 ]; then
+		printf ' "remaining_s": %s,' "$(json_int_or_null "$_remain")"
+	else
+		printf ' "remaining_s": null,'
+	fi
+	printf ' "remaining": %s,' "$(json_str "$( [ "$_running" -eq 1 ] && echo "$_remain_fmt" || echo "" )")"
+	printf ' "up_dev": %s,' "$(json_str "$_up_dev")"
+	printf ' "down_dev": %s,' "$(json_str "$_down_dev")"
+	printf ' "up_mbit": %s,' "$(json_int_or_null "$_up_mbit")"
+	printf ' "down_mbit": %s,' "$(json_int_or_null "$_down_mbit")"
+	printf ' "delay_ms": %s,' "$(json_int_or_null "$_delay")"
+	printf ' "jitter_ms": %s,' "$(json_int_or_null "$_jitter")"
+	printf ' "sqm_restart": %s,' "$(json_str "$_sqm")"
+	printf ' "pid": %s,' "$(json_int_or_null "$_pid")"
+	printf ' "shaping": %s,' "$(json_str "$_shaping")"
+	printf ' "qdisc_up": %s,' "$(json_str "$_qdisc_up")"
+	printf ' "qdisc_down": %s,' "$(json_str "$_qdisc_down")"
+	printf ' "status_text": %s,' "$(json_str "$_status_text")"
+	printf ' "max_timeout_s": %s' "$MAX_TIMEOUT_S"
+	printf ' }\n'
+}
+
+rpc_start() {
+	read_stdin
+	if ! require_json_object_or_empty; then
+		emit_error "start arguments must be a JSON object"
+		return
+	fi
+
+	_preset=$(json_get_field "$RPC_INPUT" preset)
+	_timeout=$(json_get_field "$RPC_INPUT" timeout)
+
+	# Match CLI: omitted preset defaults to normal.
+	if [ -z "$_preset" ]; then
+		_preset=normal
+	fi
+
+	if ! valid_preset "$_preset"; then
+		emit_error "invalid preset (use best, normal, worst, or mobile)"
+		return
+	fi
+
+	if [ -n "$_timeout" ]; then
+		if ! valid_timeout "$_timeout"; then
+			emit_error "timeout must be a positive integer number of seconds (1-${MAX_TIMEOUT_S})"
+			return
+		fi
+	fi
+
+	if ! find_emu; then
+		emit_error "starlink-emu is not installed"
+		return
+	fi
+
+	if is_running; then
+		emit_error "emulator is already running; stop it before starting another preset"
+		return
+	fi
+
+	if [ -n "$_timeout" ]; then
+		_out=$("$EMU_BIN" start "$_preset" "$_timeout" 2>&1)
+		_rc=$?
+	else
+		_out=$("$EMU_BIN" start "$_preset" 2>&1)
+		_rc=$?
+	fi
+
+	if [ "$_rc" -ne 0 ]; then
+		[ -n "$_out" ] || _out="starlink-emu start failed"
+		emit_error "$_out"
+		return
+	fi
+
+	printf '{ "ok": true, "message": %s }\n' "$(json_str "$_out")"
+}
+
+rpc_stop() {
+	read_stdin
+	if ! require_json_object_or_empty; then
+		emit_error "stop arguments must be a JSON object"
+		return
+	fi
+
+	if ! find_emu; then
+		emit_error "starlink-emu is not installed"
+		return
+	fi
+
+	_out=$("$EMU_BIN" stop 2>&1)
+	_rc=$?
+	if [ "$_rc" -ne 0 ]; then
+		[ -n "$_out" ] || _out="starlink-emu stop failed"
+		emit_error "$_out"
+		return
+	fi
+
+	printf '{ "ok": true, "message": %s }\n' "$(json_str "$_out")"
+}
+
+case "$1" in
+	list)
+		rpc_list
+		;;
+	call)
+		case "$2" in
+			status)
+				rpc_status
+				;;
+			start)
+				rpc_start
+				;;
+			stop)
+				rpc_stop
+				;;
+			*)
+				emit_error "unknown method"
+				;;
+		esac
+		;;
+	*)
+		emit_error "usage: list | call <method>"
+		;;
+esac
